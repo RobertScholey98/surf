@@ -75,7 +75,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sh ./install.sh
+          # the runner's login shell is bash; pin zsh so the rc file checked below is known
+          SHELL=/bin/zsh sh ./install.sh
           test -f "$HOME/.config/surf/surf.sh"
           grep -qF 'surf/surf.sh' "$HOME/.zshrc"
           pwsh -NoProfile -Command 'if ((surf -v) -notmatch "^Surf \d") { exit 1 }; surf -v'
