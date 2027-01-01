@@ -15,6 +15,8 @@
 //  - Reader threads run on a .NET Framework host where an unhandled exception kills
 //    the whole PowerShell process: every thread body and event path swallows.
 //  - All public members tolerate the exited and disposed states instead of throwing.
+//  - Cross-platform: job objects are Windows-only. On macOS/Linux the child is a plain
+//    pwsh process and KillTree() walks the descendant tree via ps(1) and SIGKILLs it.
 
 using System;
 using System.Diagnostics;
@@ -55,8 +57,11 @@ namespace Surf
         public readonly string WorkingDirectory;
         public readonly DateTime StartedAt;
 
+        public static readonly bool IsWindows =
+            Environment.OSVersion.Platform == PlatformID.Win32NT;
+
         public SurfJob(string commandText, string workingDirectory)
-            : this(commandText, workingDirectory, "powershell.exe")
+            : this(commandText, workingDirectory, IsWindows ? "powershell.exe" : "pwsh")
         {
         }
 
@@ -87,7 +92,7 @@ namespace Surf
             psi.StandardErrorEncoding = new UTF8Encoding(false);
             psi.EnvironmentVariables["FORCE_COLOR"] = "1";
 
-            _job = CreateJobObject(IntPtr.Zero, null);
+            if (IsWindows) _job = CreateJobObject(IntPtr.Zero, null);
             if (_job != IntPtr.Zero)
             {
                 JOBOBJECT_EXTENDED_LIMIT_INFORMATION info = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
@@ -259,28 +264,97 @@ namespace Surf
                 try { TerminateJobObject(job, 1); }
                 catch { }
             }
-            else
+            else if (IsWindows)
             {
                 // job creation or assignment failed: best-effort tree kill via taskkill
-                try
-                {
-                    ProcessStartInfo psi = new ProcessStartInfo("taskkill", "/T /F /PID " + ProcessId);
-                    psi.UseShellExecute = false;
-                    psi.CreateNoWindow = true;
-                    Process killer = Process.Start(psi);
-                    if (killer != null)
-                    {
-                        killer.WaitForExit(3000);
-                        killer.Dispose();
-                    }
-                }
-                catch { }
+                RunQuiet("taskkill", "/T /F /PID " + ProcessId, 3000);
+            }
+            else
+            {
+                KillUnixTree();
             }
             try
             {
                 if (!_proc.HasExited) _proc.Kill();
             }
             catch { }
+        }
+
+        // No job objects on Unix: snapshot the whole process table once, collect every
+        // descendant of the child, and SIGKILL them all in one kill(1) call. Collecting
+        // before killing keeps a mid-kill fork from being missed on the next pass.
+        private void KillUnixTree()
+        {
+            try
+            {
+                string table = RunCapture("ps", "-eo pid=,ppid=", 3000);
+                if (table == null) return;
+                System.Collections.Generic.Dictionary<int, System.Collections.Generic.List<int>> children =
+                    new System.Collections.Generic.Dictionary<int, System.Collections.Generic.List<int>>();
+                foreach (string raw in table.Split('\n'))
+                {
+                    string[] parts = raw.Trim().Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+                    int pid, ppid;
+                    if (parts.Length < 2 || !int.TryParse(parts[0], out pid) || !int.TryParse(parts[1], out ppid)) continue;
+                    if (!children.ContainsKey(ppid)) children[ppid] = new System.Collections.Generic.List<int>();
+                    children[ppid].Add(pid);
+                }
+                System.Collections.Generic.List<int> victims = new System.Collections.Generic.List<int>();
+                System.Collections.Generic.Stack<int> pending = new System.Collections.Generic.Stack<int>();
+                pending.Push(ProcessId);
+                while (pending.Count > 0)
+                {
+                    int cur = pending.Pop();
+                    victims.Add(cur);
+                    System.Collections.Generic.List<int> kids;
+                    if (children.TryGetValue(cur, out kids))
+                    {
+                        foreach (int k in kids) pending.Push(k);
+                    }
+                }
+                StringBuilder args = new StringBuilder("-KILL");
+                foreach (int v in victims) args.Append(' ').Append(v);
+                RunQuiet("kill", args.ToString(), 3000);
+            }
+            catch { }
+        }
+
+        private static void RunQuiet(string file, string args, int timeoutMs)
+        {
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo(file, args);
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+                Process p = Process.Start(psi);
+                if (p != null)
+                {
+                    p.WaitForExit(timeoutMs);
+                    p.Dispose();
+                }
+            }
+            catch { }
+        }
+
+        private static string RunCapture(string file, string args, int timeoutMs)
+        {
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo(file, args);
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+                Process p = Process.Start(psi);
+                if (p == null) return null;
+                string text = p.StandardOutput.ReadToEnd();
+                p.WaitForExit(timeoutMs);
+                p.Dispose();
+                return text;
+            }
+            catch { return null; }
         }
 
         public void Dispose()
@@ -570,6 +644,8 @@ namespace Surf
         /// <summary>Enable VT/ANSI rendering on the console. True if active afterwards.</summary>
         public static bool EnableVt()
         {
+            // Unix terminals speak VT natively; there is no console mode to flip.
+            if (!SurfJob.IsWindows) return true;
             try
             {
                 IntPtr handle = GetStdHandle(STD_OUTPUT_HANDLE);

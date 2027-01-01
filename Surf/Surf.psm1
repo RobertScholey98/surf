@@ -17,9 +17,10 @@
 # return to browsing), background (keep browsing; the process pins to the top of
 # every listing - Enter attaches to a live tail with stdin forwarding, Ctrl+C stops
 # the process tree, Esc Esc detaches, PgUp scrolls history, K kills/dismisses), and
-# pane (opens in a Windows Terminal split - the home for full TUIs like claude).
-# Background processes are scoped to the surf session: leaving surf stops them
-# after a Y/N confirm, and a kernel job object guarantees nothing is orphaned.
+# pane (opens in a terminal split - Windows Terminal, tmux or iTerm2 - the home for
+# full TUIs like claude). Background processes are scoped to the surf session:
+# leaving surf stops them after a Y/N confirm, and a kernel job object (Windows) or
+# a process-tree kill (macOS/Linux) guarantees nothing is orphaned.
 #
 # Custom commands support {hovered} (item under cursor), {selected} (Space-marked
 # items) and {dir} (viewed folder); expansions are quoted automatically.
@@ -36,13 +37,13 @@
 #                    Directories with blocked items show a virtual "surf-blocklist (n folders,
 #                    n files)" entry at the bottom - Enter/Right opens it to un-list (B),
 #                    cd (Enter) or browse (Right); Left/Esc returns to the listing.
-#   T                open the highlighted folder in a new terminal tab (Windows Terminal;
-#                    falls back to a new PowerShell window if wt.exe is not available)
+#   T                open the highlighted folder in a new terminal tab (Windows Terminal,
+#                    tmux, iTerm2 or Terminal.app; falls back to a new window)
 #   S                search: type a query, Enter finds folders recursively under the
 #                    current directory (first 200 matches), Esc cancels. In the results
 #                    list, Left/Esc goes back to browsing; Enter/Right/B/T work as usual.
-#   Del              delete the highlighted folder or file to the Recycle Bin,
-#                    after a Y/N confirmation in the footer
+#   Del              delete the highlighted folder or file to the Recycle Bin (Trash on
+#                    macOS/Linux), after a Y/N confirmation in the footer
 #   Space            mark/un-mark the highlighted folder or file. Marks pin to a
 #                    group at the top of every listing, survive navigation, and feed
 #                    {selected}; Esc clears them all
@@ -68,12 +69,30 @@
 #   Enter            cd to the highlighted folder
 #   Right            browse into the highlighted folder
 #
-# State lives in %APPDATA%\surf\ (blacklist.txt and favourites.txt, one full path per line).
+# State lives in %APPDATA%\surf\ on Windows and ~/.config/surf/ elsewhere (blacklist.txt
+# and favourites.txt, one full path per line).
+#
+# Shell integration: when SURF_CD_FILE names a file, the directory surf would cd the
+# session to is also written there. The zsh/bash wrapper installed by install.sh uses
+# this to move the calling Unix shell after pwsh exits.
 
-# Compile the native process helper once per session. Assemblies cannot unload on
+# ---- platform ---------------------------------------------------------------
+# $IsWindows and friends do not exist on Windows PowerShell 5.1, which is Windows-only.
+$script:SurfIsWindows = ($PSVersionTable.PSEdition -ne 'Core') -or [bool]$IsWindows
+$script:SurfIsMacOS   = [bool]$IsMacOS
+$script:SurfSep       = [System.IO.Path]::DirectorySeparatorChar
+$script:SurfSepChars  = [char[]]@('\', '/')
+# Windows and macOS filesystems are case-insensitive by default; Linux is not.
+$script:SurfPathComparison = if ($IsLinux) { [System.StringComparison]::Ordinal }
+                             else { [System.StringComparison]::OrdinalIgnoreCase }
+$script:SurfTrashName = if ($script:SurfIsWindows) { 'Recycle Bin' } else { 'Trash' }
+
+# Compiles the native process helper on first use. Assemblies cannot unload on
 # .NET Framework, so re-imports reuse the loaded type; changing SurfJob.cs therefore
-# requires a fresh PowerShell session.
-if (-not ('Surf.SurfJob' -as [type])) {
+# requires a fresh PowerShell session. Compilation is deferred because it costs
+# close to a second on pwsh and most sessions never start a background process.
+function Initialize-SurfJobType {
+    if ('Surf.SurfJob' -as [type]) { return }
     $surfJobPath = Join-Path $PSScriptRoot 'SurfJob.cs'
     if ($PSVersionTable.PSEdition -eq 'Core') {
         # Let Add-Type supply the reference set for the runtime it is hosted by.
@@ -84,7 +103,128 @@ if (-not ('Surf.SurfJob' -as [type])) {
     }
 }
 
-$script:SurfDataDir        = Join-Path $env:APPDATA 'surf'
+# True when $Path is $Root or lies beneath it on a path-segment boundary.
+function Test-SurfPathWithin {
+    param([string]$Path, [string]$Root)
+    $p = $Path.TrimEnd($script:SurfSepChars)
+    $r = $Root.TrimEnd($script:SurfSepChars)
+    return $p.Equals($r, $script:SurfPathComparison) -or
+        $p.StartsWith($r + $script:SurfSep, $script:SurfPathComparison)
+}
+
+function Test-SurfSamePath {
+    param([string]$A, [string]$B)
+    return $A.TrimEnd($script:SurfSepChars).Equals($B.TrimEnd($script:SurfSepChars), $script:SurfPathComparison)
+}
+
+# Leaves the session in $Target. With SURF_CD_FILE set, the path is also handed
+# to the wrapping Unix shell so it can follow.
+function Set-SurfExitLocation {
+    param([string]$Target)
+    Set-Location -LiteralPath $Target
+    if ($env:SURF_CD_FILE) {
+        try { [System.IO.File]::WriteAllText($env:SURF_CD_FILE, $Target) } catch { }
+    }
+}
+
+# Sends a file or folder to the Recycle Bin / Trash. Throws on failure.
+function Remove-SurfToTrash {
+    param([string]$Path)
+    if ($script:SurfIsWindows) {
+        # VB FileIO gives us real Recycle Bin deletion on 5.1 and 7
+        Add-Type -AssemblyName Microsoft.VisualBasic -ErrorAction Stop
+        if (Test-Path -LiteralPath $Path -PathType Container) {
+            [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($Path, 'OnlyErrorDialogs', 'SendToRecycleBin')
+        } else {
+            [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($Path, 'OnlyErrorDialogs', 'SendToRecycleBin')
+        }
+        return
+    }
+    if ($script:SurfIsMacOS) {
+        $as = $Path.Replace('\', '\\').Replace('"', '\"')
+        $out = & osascript -e "tell application `"Finder`" to delete POSIX file `"$as`"" 2>&1
+        if ($LASTEXITCODE -ne 0) { throw "Finder refused: $out" }
+        return
+    }
+    if (Get-Command gio -ErrorAction SilentlyContinue) {
+        $out = & gio trash -- $Path 2>&1
+        if ($LASTEXITCODE -ne 0) { throw "gio trash failed: $out" }
+        return
+    }
+    throw 'No trash available on this system (install gio)'
+}
+
+# Opens a terminal tab (or split with -Split) at $Dir, optionally running the
+# PowerShell source $CommandText there and keeping the shell open afterwards.
+# Returns a short label for the thing opened; throws when no terminal is usable.
+# Windows: Windows Terminal, else a new PowerShell window. Elsewhere: tmux when
+# inside one, else iTerm2 or Terminal.app on macOS.
+function Open-SurfTerminal {
+    param([string]$Dir, [string]$CommandText, [switch]$Split)
+    $b64 = $null
+    if ($CommandText) {
+        $b64 = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($CommandText))
+    }
+    if ($script:SurfIsWindows) {
+        if (Get-Command wt.exe -ErrorAction SilentlyContinue) {
+            # quote only when needed; a trailing \ before a closing quote
+            # would escape it, so double it
+            $dirArg = $Dir
+            if ($dirArg -match '\s') {
+                if ($dirArg.EndsWith('\')) { $dirArg += '\' }
+                $dirArg = "`"$dirArg`""
+            }
+            # -w 0 targets the most-recently-used WT window - normally the one
+            # surf lives in, but not guaranteed if another WT window was focused
+            $wtArgs = @('-w', '0', $(if ($Split) { 'sp' } else { 'nt' }), '-d', $dirArg)
+            if ($b64) { $wtArgs += @('powershell', '-NoProfile', '-NoExit', '-EncodedCommand', $b64) }
+            Start-Process wt.exe -ArgumentList $wtArgs
+            return $(if ($Split) { 'pane' } else { 'new tab' })
+        }
+        if ($b64) {
+            Start-Process powershell.exe -WorkingDirectory $Dir -ArgumentList @('-NoProfile', '-NoExit', '-EncodedCommand', $b64)
+        } else {
+            Start-Process powershell.exe -WorkingDirectory $Dir
+        }
+        return 'new window'
+    }
+    if ($env:TMUX) {
+        $tmuxArgs = @($(if ($Split) { 'split-window' } else { 'new-window' }), '-c', $Dir)
+        if ($b64) { $tmuxArgs += "pwsh -NoProfile -NoExit -EncodedCommand $b64" }
+        $out = & tmux @tmuxArgs 2>&1
+        if ($LASTEXITCODE -ne 0) { throw "tmux: $out" }
+        return $(if ($Split) { 'tmux pane' } else { 'tmux window' })
+    }
+    if ($script:SurfIsMacOS) {
+        # the line typed into the new shell: single-quoted for sh/zsh, then
+        # escaped again as an AppleScript string literal
+        $shellCmd = "cd '" + $Dir.Replace("'", "'\''") + "'"
+        if ($b64) { $shellCmd += " && pwsh -NoProfile -NoExit -EncodedCommand $b64" }
+        $as = $shellCmd.Replace('\', '\\').Replace('"', '\"')
+        if ($env:TERM_PROGRAM -eq 'iTerm.app') {
+            $open = if ($Split) {
+                "tell current session of current window`n  set target to (split vertically with default profile)`nend tell"
+            } else {
+                "tell current window`n  set target to current session of (create tab with default profile)`nend tell"
+            }
+            $script = "tell application `"iTerm2`"`n  if (count of windows) is 0 then create window with default profile`n  $open`n  tell target to write text `"$as`"`nend tell"
+            $out = & osascript -e $script 2>&1
+            if ($LASTEXITCODE -ne 0) { throw "iTerm2: $out" }
+            return $(if ($Split) { 'iTerm2 pane' } else { 'iTerm2 tab' })
+        }
+        $script = "tell application `"Terminal`"`n  activate`n  do script `"$as`"`nend tell"
+        $out = & osascript -e $script 2>&1
+        if ($LASTEXITCODE -ne 0) { throw "Terminal: $out" }
+        return 'new Terminal window'
+    }
+    throw 'no supported terminal found (run surf inside tmux)'
+}
+
+$script:SurfDataDir        = if ($script:SurfIsWindows) { Join-Path $env:APPDATA 'surf' }
+                             else {
+                                 $cfg = if ($env:XDG_CONFIG_HOME) { $env:XDG_CONFIG_HOME } else { Join-Path $HOME '.config' }
+                                 Join-Path $cfg 'surf'
+                             }
 $script:SurfBlacklistFile  = Join-Path $script:SurfDataDir 'blacklist.txt'
 $script:SurfFavouritesFile = Join-Path $script:SurfDataDir 'favourites.txt'
 $script:SurfCommandsFile   = Join-Path $script:SurfDataDir 'commands.json'
@@ -313,7 +453,8 @@ function Remove-SurfCommand {
 # the returned plans.
 
 # Parses `git worktree list --porcelain` output. First block is the main
-# worktree. Paths come back with git's forward slashes; normalised to Windows.
+# worktree. Paths come back with git's forward slashes; normalised to backslashes
+# on Windows (a backslash is an ordinary filename character elsewhere).
 function ConvertFrom-SurfWorktreeList {
     param(
         [string]$Text,
@@ -322,7 +463,8 @@ function ConvertFrom-SurfWorktreeList {
     $result = @()
     foreach ($block in ($Text -split "(`r`n|`n){2,}")) {
         if ($block -notmatch '(?m)^worktree (.+)$') { continue }
-        $wtPath = $Matches[1].Trim().Replace('/', '\')
+        $wtPath = $Matches[1].Trim()
+        if ($script:SurfIsWindows) { $wtPath = $wtPath.Replace('/', '\') }
         $branch = $null
         if ($block -match '(?m)^branch refs/heads/(.+)$') { $branch = $Matches[1].Trim() }
         $result += ,([pscustomobject]@{
@@ -337,13 +479,11 @@ function ConvertFrom-SurfWorktreeList {
     # CurrentDir (on a path-segment boundary): a worktree nested inside the
     # main one must win over its container
     if ($CurrentDir) {
-        $cur = $CurrentDir.TrimEnd('\')
         $best = $null
         foreach ($wt in $result) {
-            $p = $wt.Path.TrimEnd('\')
-            $isUnder = $cur.Equals($p, [System.StringComparison]::OrdinalIgnoreCase) -or
-                $cur.StartsWith("$p\", [System.StringComparison]::OrdinalIgnoreCase)
-            if ($isUnder -and (-not $best -or $p.Length -gt $best.Path.TrimEnd('\').Length)) { $best = $wt }
+            $p = $wt.Path.TrimEnd($script:SurfSepChars)
+            $isUnder = Test-SurfPathWithin -Path $CurrentDir -Root $p
+            if ($isUnder -and (-not $best -or $p.Length -gt $best.Path.TrimEnd($script:SurfSepChars).Length)) { $best = $wt }
         }
         if ($best) { $best.IsCurrent = $true }
     }
@@ -360,7 +500,7 @@ function Resolve-SurfWorktreeRoot {
     $wts = @($Worktrees)
     if ($wts.Count -eq 0) { return $null }
     if ($wts[0].IsBare) {
-        $parent = [System.IO.Path]::GetDirectoryName($wts[0].Path.TrimEnd('\'))
+        $parent = [System.IO.Path]::GetDirectoryName($wts[0].Path.TrimEnd($script:SurfSepChars))
         if (-not $parent) { $parent = $wts[0].Path }
         return @{ MainRoot = $parent; Rows = @($wts | Where-Object { -not $_.IsBare }) }
     }
@@ -430,9 +570,7 @@ function Resolve-SurfWorktreeAddPlan {
     $rel = if ($RelativePath -and $RelativePath.Trim()) { $RelativePath.Trim() }
            else { $BranchName -replace '[/\\]', '-' }
     $wtPath = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($RepoRoot, $rel))
-    $taken = @($ExistingWorktreePaths | Where-Object {
-        $_.TrimEnd('\').Equals($wtPath.TrimEnd('\'), [System.StringComparison]::OrdinalIgnoreCase)
-    })
+    $taken = @($ExistingWorktreePaths | Where-Object { Test-SurfSamePath -A $_ -B $wtPath })
     if ($taken) {
         return @{ Ok = $false; Error = "A worktree already lives at '$wtPath'."; WorktreePath = $null; Steps = $null }
     }
@@ -838,11 +976,32 @@ function surf {
 
     function Get-SurfDrives {
         $list = New-Object System.Collections.Generic.List[object]
-        foreach ($d in @(Get-PSDrive -PSProvider FileSystem | Sort-Object Name)) {
-            if (-not $d.Root) { continue }
-            $label = $d.Root
-            if ($null -ne $d.Free) { $label += ('  ({0:N0} GB free)' -f ($d.Free / 1GB)) }
-            $list.Add((New-SurfEntry $label 'drive' $d.Root))
+        if ($script:SurfIsWindows) {
+            foreach ($d in @(Get-PSDrive -PSProvider FileSystem | Sort-Object Name)) {
+                if (-not $d.Root) { continue }
+                $label = $d.Root
+                if ($null -ne $d.Free) { $label += ('  ({0:N0} GB free)' -f ($d.Free / 1GB)) }
+                $list.Add((New-SurfEntry $label 'drive' $d.Root))
+            }
+            return ,$list
+        }
+        # Unix: the root filesystem, then (macOS) every mounted volume except the
+        # boot volume's own /Volumes alias, which is just / again
+        $roots = @(@{ Label = '/'; Path = '/' })
+        if ($script:SurfIsMacOS -and (Test-Path -LiteralPath '/Volumes')) {
+            foreach ($v in @(Get-ChildItem -LiteralPath '/Volumes' -Force -ErrorAction SilentlyContinue | Sort-Object Name)) {
+                if (-not $v.PSIsContainer) { continue }
+                if ($v.LinkType -and $v.Target -eq '/') { continue }
+                $roots += @{ Label = $v.Name; Path = $v.FullName }
+            }
+        }
+        foreach ($r in $roots) {
+            $label = $r.Label
+            try {
+                $free = (New-Object System.IO.DriveInfo($r.Path)).AvailableFreeSpace
+                $label += ('  ({0:N0} GB free)' -f ($free / 1GB))
+            } catch { }
+            $list.Add((New-SurfEntry $label 'drive' $r.Path))
         }
         return ,$list
     }
@@ -928,6 +1087,7 @@ function surf {
             [Console]::TreatControlCAsInput = $true
             [Console]::CursorVisible = $true
             Clear-Host
+            Initialize-SurfJobType
             $vtOk = [Surf.SurfConsole]::EnableVt()
             Write-Host (" attached: $($job.CommandText)") -ForegroundColor Black -BackgroundColor Cyan
             Write-Host ' type to send input (Enter sends the line)   Ctrl+C stop   Esc Esc detach   PgUp history' -ForegroundColor DarkGray
@@ -1166,7 +1326,10 @@ function surf {
         } elseif ($cmdToRun.Mode -eq 'background') {
             try {
                 # match the hosting edition so PS7 users' commands run under pwsh
-                $launcher = if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh.exe' } else { 'powershell.exe' }
+                $launcher = if (-not $script:SurfIsWindows) { 'pwsh' }
+                            elseif ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh.exe' }
+                            else { 'powershell.exe' }
+                Initialize-SurfJobType
                 $job = New-Object Surf.SurfJob($exp.Text, $path, $launcher)
                 $procTable.Add(@{ Job = $job; Title = $cmdToRun.Command })
                 $message = "Started in background: $($cmdToRun.Command)"
@@ -1177,21 +1340,8 @@ function surf {
             }
         } elseif ($cmdToRun.Mode -eq 'pane') {
             try {
-                $b64 = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($exp.Text))
-                if (Get-Command wt.exe -ErrorAction SilentlyContinue) {
-                    $dirArg = $path
-                    if ($dirArg -match '\s') {
-                        if ($dirArg.EndsWith('\')) { $dirArg += '\' }
-                        $dirArg = "`"$dirArg`""
-                    }
-                    # -w 0 targets the most-recently-used WT window - normally the one
-                    # surf lives in, but not guaranteed if another WT window was focused
-                    Start-Process wt.exe -ArgumentList @('-w', '0', 'sp', '-d', $dirArg, 'powershell', '-NoProfile', '-NoExit', '-EncodedCommand', $b64)
-                    $message = "Opened in pane: $($cmdToRun.Command)"
-                } else {
-                    Start-Process powershell.exe -WorkingDirectory $path -ArgumentList @('-NoProfile', '-NoExit', '-EncodedCommand', $b64)
-                    $message = "Opened in new window: $($cmdToRun.Command)"
-                }
+                $where = Open-SurfTerminal -Dir $path -CommandText $exp.Text -Split
+                $message = "Opened in ${where}: $($cmdToRun.Command)"
                 if ($cmdToRun.Command -match '\{selected\}') { $marks = @() }
             } catch {
                 $message = "Could not open pane: $($_.Exception.Message)"
@@ -1245,7 +1395,7 @@ function surf {
                                Write-Host '  e - exit surf, run in the terminal (interactive / long-running)'
                                Write-Host '  c - contained: run inside surf, show output, return to browsing'
                                Write-Host '  b - background: keep browsing, process pinned in the listing'
-                               Write-Host '  p - pane: open in a Windows Terminal split (full TUIs like claude)'
+                               Write-Host '  p - pane: open in a terminal split - Windows Terminal, tmux, iTerm2 (full TUIs like claude)'
                                $ans = Read-Host 'Choose [e/c/b/p]'
                                switch -Regex ($ans) {
                                    '^c' { 'contained'; break }
@@ -1490,7 +1640,7 @@ function surf {
             }
 
             $footer = if ($confirmQuit) { " $((@($procTable | Where-Object { -not $_.Job.HasExited })).Count) process(es) running - stop them and leave?   Y / N" }
-                      elseif ($confirmDelete) { " Delete '$($confirmDelete.Name)' (to Recycle Bin)?   Y / N" }
+                      elseif ($confirmDelete) { " Delete '$($confirmDelete.Name)' (to $($script:SurfTrashName))?   Y / N" }
                       elseif ($confirmWt) {
                           $wtLeaf = [System.IO.Path]::GetFileName($confirmWt.Wt.Path)
                           if ($confirmWt.Stage -eq 'force') { " '$wtLeaf' has uncommitted changes - remove anyway?   Y / N" }
@@ -1578,13 +1728,7 @@ function surf {
                     $target = $confirmDelete
                     $confirmDelete = $null
                     try {
-                        # VB FileIO gives us real Recycle Bin deletion on 5.1 and 7
-                        Add-Type -AssemblyName Microsoft.VisualBasic -ErrorAction Stop
-                        if (Test-Path -LiteralPath $target.FullPath -PathType Container) {
-                            [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($target.FullPath, 'OnlyErrorDialogs', 'SendToRecycleBin')
-                        } else {
-                            [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile($target.FullPath, 'OnlyErrorDialogs', 'SendToRecycleBin')
-                        }
+                        Remove-SurfToTrash -Path $target.FullPath
                         # drop dangling references to the deleted path
                         if ($favourites -contains $target.FullPath) {
                             $favourites = @($favourites | Where-Object { $_ -ne $target.FullPath })
@@ -1594,12 +1738,12 @@ function surf {
                             $blacklist = @($blacklist | Where-Object { $_ -ne $target.FullPath })
                             Save-SurfBlacklist $blacklist
                         }
-                        $message = "Deleted to Recycle Bin: $($target.Name)"
+                        $message = "Deleted to $($script:SurfTrashName): $($target.Name)"
                         if ($mode -eq 'browse') {
                             try { $entries = Get-SurfListing $path } catch { }
                         } elseif ($mode -eq 'results') {
                             $entries = @($entries | Where-Object {
-                                $_.FullPath -ne $target.FullPath -and -not $_.FullPath.StartsWith("$($target.FullPath)\", [System.StringComparison]::OrdinalIgnoreCase)
+                                -not (Test-SurfPathWithin -Path $_.FullPath -Root $target.FullPath)
                             })
                             if ($entries.Count -eq 0) {
                                 try { $entries = Get-SurfListing $path } catch { }
@@ -1627,7 +1771,7 @@ function surf {
                     }
                     $procTable.Clear()
                     switch ($cq.Action) {
-                        'cd'  { Set-Location -LiteralPath $cq.Target; return }
+                        'cd'  { Set-SurfExitLocation -Target $cq.Target; return }
                         'run' { break main }
                         default { return }
                     }
@@ -1660,15 +1804,10 @@ function surf {
                     # removing the worktree we're standing in: land in the main
                     # worktree first, both surf's view and the process cwd (a dir
                     # that is someone's cwd cannot be deleted on Windows)
-                    $wtTrim = $wtTarget.Path.TrimEnd('\')
-                    $procCwd = (Get-Location).Path.TrimEnd('\')
-                    if ($procCwd.Equals($wtTrim, [System.StringComparison]::OrdinalIgnoreCase) -or
-                        $procCwd.StartsWith("$wtTrim\", [System.StringComparison]::OrdinalIgnoreCase)) {
+                    if (Test-SurfPathWithin -Path (Get-Location).Path -Root $wtTarget.Path) {
                         Set-Location -LiteralPath $mainRoot
                     }
-                    $pathTrim = $path.TrimEnd('\')
-                    if ($pathTrim.Equals($wtTrim, [System.StringComparison]::OrdinalIgnoreCase) -or
-                        $pathTrim.StartsWith("$wtTrim\", [System.StringComparison]::OrdinalIgnoreCase)) {
+                    if (Test-SurfPathWithin -Path $path -Root $wtTarget.Path) {
                         $path = $mainRoot
                     }
                     $gitDir = $mainRoot; $gitSteps = $plan.Steps
@@ -2059,20 +2198,8 @@ function surf {
                                 $message = 'Folder no longer exists'
                             } else {
                                 try {
-                                    if (Get-Command wt.exe -ErrorAction SilentlyContinue) {
-                                        # quote only when needed; a trailing \ before a closing quote
-                                        # would escape it, so double it
-                                        $dirArg = $target
-                                        if ($dirArg -match '\s') {
-                                            if ($dirArg.EndsWith('\')) { $dirArg += '\' }
-                                            $dirArg = "`"$dirArg`""
-                                        }
-                                        Start-Process wt.exe -ArgumentList @('-w', '0', 'nt', '-d', $dirArg)
-                                        $message = "Opened in new tab: $target"
-                                    } else {
-                                        Start-Process powershell.exe -WorkingDirectory $target
-                                        $message = "Opened new window: $target"
-                                    }
+                                    $where = Open-SurfTerminal -Dir $target
+                                    $message = "Opened in ${where}: $target"
                                 } catch { $message = "Could not open terminal: $($_.Exception.Message)" }
                             }
                         }
@@ -2195,7 +2322,7 @@ function surf {
                         if (Test-SurfProcsRunning) {
                             $confirmQuit = @{ Action = 'cd'; Target = $e.FullPath }
                         } else {
-                            Set-Location -LiteralPath $e.FullPath; return
+                            Set-SurfExitLocation -Target $e.FullPath; return
                         }
                     }
                 }
@@ -2279,7 +2406,7 @@ function surf {
 
     # an exit-mode command runs here, after the TUI has fully released the console
     if ($pendingRun) {
-        Set-Location -LiteralPath $pendingRun.Dir
+        Set-SurfExitLocation -Target $pendingRun.Dir
         Write-Host "> $($pendingRun.Text)" -ForegroundColor DarkCyan
         $prevEnc = [Console]::OutputEncoding
         try {
