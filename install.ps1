@@ -5,7 +5,8 @@
 #   - Run via 'irm .../install.ps1 | iex': downloads the latest release zip from GitHub.
 #
 # Installs into the current-user module path for whichever PowerShell edition is running,
-# so it works from both Windows PowerShell 5.1 and PowerShell 7.
+# so it works from Windows PowerShell 5.1, PowerShell 7 on Windows, and pwsh on macOS/Linux
+# (where install.sh wraps this script and adds zsh/bash integration).
 #
 # Offers to add "Set-Alias s surf" to your profile; use -Alias or -NoAlias to skip the prompt.
 
@@ -18,8 +19,10 @@ $ErrorActionPreference = 'Stop'
 
 $Repo = 'RobertScholey98/surf'
 
+$onWindows = ($PSVersionTable.PSEdition -ne 'Core') -or $IsWindows
 $docs = [Environment]::GetFolderPath('MyDocuments')
-$moduleRoot = if ($PSVersionTable.PSEdition -eq 'Core') { Join-Path $docs 'PowerShell\Modules' }
+$moduleRoot = if (-not $onWindows) { Join-Path $HOME '.local/share/powershell/Modules' }
+              elseif ($PSVersionTable.PSEdition -eq 'Core') { Join-Path $docs 'PowerShell\Modules' }
               else { Join-Path $docs 'WindowsPowerShell\Modules' }
 $dest = Join-Path $moduleRoot 'Surf'
 
@@ -36,7 +39,7 @@ if ($localModule -and (Test-Path (Join-Path $localModule 'Surf.psd1'))) {
     $release = Invoke-RestMethod "https://api.github.com/repos/$Repo/releases/latest"
     $asset = $release.assets | Where-Object { $_.name -like 'Surf*.zip' } | Select-Object -First 1
     if (-not $asset) { throw "No Surf*.zip asset found on the latest release." }
-    $tmp = Join-Path $env:TEMP "surf-install-$([IO.Path]::GetRandomFileName())"
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) "surf-install-$([IO.Path]::GetRandomFileName())"
     New-Item -ItemType Directory -Path $tmp | Out-Null
     try {
         $zip = Join-Path $tmp $asset.name

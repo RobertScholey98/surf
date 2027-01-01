@@ -1,7 +1,7 @@
 # Builds a release zip (dist\Surf-<version>.zip) for attaching to a GitHub release.
 $ErrorActionPreference = 'Stop'
 
-$manifest = Import-PowerShellDataFile (Join-Path $PSScriptRoot 'Surf\Surf.psd1')
+$manifest = Import-PowerShellDataFile (Join-Path (Join-Path $PSScriptRoot 'Surf') 'Surf.psd1')
 $version = $manifest.ModuleVersion
 $dist = Join-Path $PSScriptRoot 'dist'
 New-Item -ItemType Directory -Force -Path $dist | Out-Null
