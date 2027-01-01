@@ -6,7 +6,7 @@ on:
   pull_request:
 
 jobs:
-  test:
+  test-windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -24,6 +24,7 @@ jobs:
         run: |
           Import-Module ./Surf/Surf.psd1 -Force -ErrorAction Stop
           if (-not (Get-Command surf)) { exit 1 }
+          & (Get-Module Surf) { Initialize-SurfJobType }
           if (-not ('Surf.SurfJob' -as [type])) { exit 1 }
           'imported OK on PS ' + $PSVersionTable.PSVersion
 
@@ -38,5 +39,46 @@ jobs:
         run: |
           Import-Module ./Surf/Surf.psd1 -Force -ErrorAction Stop
           if (-not (Get-Command surf)) { exit 1 }
+          & (Get-Module Surf) { Initialize-SurfJobType }
           if (-not ('Surf.SurfJob' -as [type])) { exit 1 }
           'imported OK on PS ' + $PSVersionTable.PSVersion
+
+  test-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Lint (PSScriptAnalyzer)
+        shell: pwsh
+        run: |
+          Install-Module PSScriptAnalyzer -Force -Scope CurrentUser
+          $results = Invoke-ScriptAnalyzer -Path ./Surf -Recurse -Severity Warning,Error
+          $results | Format-Table -AutoSize
+          if ($results | Where-Object Severity -eq 'Error') { exit 1 }
+
+      - name: Import on pwsh (macOS)
+        shell: pwsh
+        run: |
+          Import-Module ./Surf/Surf.psd1 -Force -ErrorAction Stop
+          if (-not (Get-Command surf)) { exit 1 }
+          & (Get-Module Surf) { Initialize-SurfJobType }
+          if (-not ('Surf.SurfJob' -as [type])) { exit 1 }
+          'imported OK on PS ' + $PSVersionTable.PSVersion + ' / ' + [System.Runtime.InteropServices.RuntimeInformation]::OSDescription
+
+      - name: Pester tests
+        shell: pwsh
+        run: |
+          Install-Module Pester -Force -Scope CurrentUser -SkipPublisherCheck
+          Invoke-Pester -Path ./tests -CI
+
+      - name: install.sh end to end
+        shell: bash
+        run: |
+          set -euo pipefail
+          sh ./install.sh
+          test -f "$HOME/.config/surf/surf.sh"
+          grep -qF 'surf/surf.sh' "$HOME/.zshrc"
+          pwsh -NoProfile -Command 'if ((surf -v) -notmatch "^Surf \d") { exit 1 }; surf -v'
+          # the shell function must define cleanly in both shells
+          zsh -c 'source ~/.config/surf/surf.sh; whence -w surf | grep -q function'
+          bash -c 'source ~/.config/surf/surf.sh; declare -F surf >/dev/null'
