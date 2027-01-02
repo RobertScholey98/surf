@@ -6,7 +6,7 @@
 [![GitHub release](https://img.shields.io/github/v/release/RobertScholey98/surf)](https://github.com/RobertScholey98/surf/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**A keyboard-first directory navigator and Git worktree manager for Windows terminals.**
+**A keyboard-first directory navigator and Git worktree manager for Windows and macOS terminals.**
 
 Surf replaces the repetitive `ls`, `cd`, and `git worktree` commands in a normal
 terminal workflow. Browse with the arrow keys, press Enter to move the calling shell,
@@ -23,14 +23,33 @@ and manage every worktree in the repository without remembering Git's worktree s
 - **Bring common commands with you.** Bind commands to single keys or discoverable key
   chains, with the hovered item, marked items, and current directory as inputs.
 - **Stay inside the terminal.** Run quick commands inline, keep long-running processes
-  attached to the Surf session, or open a full TUI in a Windows Terminal pane.
-- **Use Windows-native safety rails.** File deletion goes to the Recycle Bin, destructive
+  attached to the Surf session, or open a full TUI in a Windows Terminal, tmux, or iTerm2
+  pane.
+- **Use native safety rails.** File deletion goes to the Recycle Bin or Trash, destructive
   worktree operations are confirmed, and background process trees are cleaned up when
   the Surf session ends.
+- **Run it where you work.** Windows PowerShell 5.1, PowerShell 7 on Windows, or pwsh on
+  macOS and Linux, where a one-line installer adds a `surf` function to zsh or bash.
 
 ## Installation
 
-### PowerShell 7.4 or newer (recommended)
+### macOS (one command)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/RobertScholey98/surf/main/install.sh | sh
+```
+
+The script installs PowerShell 7 with Homebrew if `pwsh` is missing, installs the latest
+Surf release for the current user, and adds a `surf` function to your `~/.zshrc` (or
+`~/.bashrc`). That function runs Surf inside `pwsh` and then moves your shell to the
+folder you chose, so `surf` works from a normal zsh prompt. Open a new terminal
+afterwards and type `surf`. Rerun the same command to update.
+
+The same script works on Linux when `pwsh` is already installed or Homebrew is available.
+Inside `pwsh` itself, the module is installed and works directly, and the Gallery commands
+below apply on every platform.
+
+### Windows: PowerShell 7.4 or newer (recommended)
 
 Surf is published on the [PowerShell Gallery](https://www.powershellgallery.com/packages/Surf):
 
@@ -74,7 +93,8 @@ Download `Surf-<version>.zip` from the latest
 the included `Surf` folder into the appropriate module directory:
 
 - Windows PowerShell 5.1: `Documents\WindowsPowerShell\Modules\`
-- PowerShell 7+: `Documents\PowerShell\Modules\`
+- PowerShell 7+ on Windows: `Documents\PowerShell\Modules\`
+- pwsh on macOS and Linux: `~/.local/share/powershell/Modules/`
 
 ### Optional shorthand
 
@@ -99,6 +119,10 @@ modified.
 
 Open a new PowerShell session after an update. PowerShell does not replace a module—or
 Surf's compiled process helper—while the current session is still using it.
+
+On macOS the zsh `surf` function forwards its arguments, so `surf update` works from zsh
+too. Rerunning the `install.sh` command also updates both the module and the shell
+function.
 
 ## Quick start
 
@@ -159,9 +183,9 @@ keymap.
 | `F` | Toggle the highlighted file or folder as a favourite |
 | `B` | Add the highlighted item to the blocklist; inside the blocklist view, restore it |
 | `S` | Search recursively for folders below the current directory |
-| `T` | Open the highlighted directory in a new Windows Terminal tab |
+| `T` | Open the highlighted directory in a new terminal tab (Windows Terminal, tmux, iTerm2, or a Terminal.app window) |
 | `W` | Open the Git worktree management view |
-| `Del` | Move the highlighted file or folder to the Recycle Bin after confirmation |
+| `Del` | Move the highlighted file or folder to the Recycle Bin or Trash after confirmation |
 | `?` | Open the in-app help overlay |
 | `a-z`, `0-9` | Run a custom command or open a custom command chain |
 
@@ -312,7 +336,7 @@ shown by `surf help`, the `?` overlay, and chain menus.
 | Exit | `-Exit` | Close Surf, move to the viewed directory, and run in the calling shell |
 | Contained | `-Contained` | Run inside Surf, keep the output visible, then return to browsing |
 | Background | `-Background` | Keep running while Surf remains open and pin live status above the listing |
-| Pane | `-Pane` | Open in a Windows Terminal split; fall back to a new PowerShell window |
+| Pane | `-Pane` | Open in a terminal split: Windows Terminal, tmux, or iTerm2; otherwise a new window |
 
 ### Placeholders
 
@@ -367,15 +391,19 @@ directory listing with its state and latest output line.
 
 Surf captures complete lines and unterminated prompts, forwards line input to the child,
 and keeps a bounded in-memory history. Exiting Surf with active processes requires
-confirmation. A Windows job object ensures child processes are cleaned up with their
-owning Surf session, including when the terminal tab closes unexpectedly.
+confirmation. On Windows a job object ensures child processes are cleaned up with their
+owning Surf session, including when the terminal tab closes unexpectedly. On macOS and
+Linux, Surf walks the process tree and terminates every descendant when it stops a job.
 
 Pane mode is intended for full-screen interactive applications such as editors and AI
-coding tools. These receive a real terminal rather than captured standard streams.
+coding tools. These receive a real terminal rather than captured standard streams. The
+split opens in Windows Terminal on Windows, in tmux when Surf runs inside a tmux session,
+in iTerm2 when that is the host terminal, and otherwise as a new Terminal.app window.
 
 ## Configuration and stored data
 
-Surf stores per-user state in `%APPDATA%\surf\`:
+Surf stores per-user state in `%APPDATA%\surf\` on Windows and `~/.config/surf/` on macOS
+and Linux (`$XDG_CONFIG_HOME/surf/` when that variable is set):
 
 | File | Purpose |
 | --- | --- |
@@ -387,18 +415,24 @@ Surf stores per-user state in `%APPDATA%\surf\`:
 No repository-local Surf configuration is required. Marks and background processes exist
 only for the lifetime of the current Surf session.
 
+On macOS and Linux the installer also writes `~/.config/surf/surf.sh`, the shell function
+that launches Surf in `pwsh`. It passes a temporary file in `SURF_CD_FILE`; Surf writes
+the chosen directory there on exit and the function `cd`s to it.
+
 ## Requirements
 
-- Windows
-- PowerShell 7.4 or newer recommended
-- Windows PowerShell 5.1 and older PowerShell 7 releases supported
+- Windows, macOS, or Linux
+- PowerShell 7.4 or newer recommended (`brew install powershell` on macOS)
+- Windows PowerShell 5.1 and older PowerShell 7 releases supported on Windows
 - `Microsoft.PowerShell.PSResourceGet` for `surf update` (included with PowerShell 7.4+)
 - Git for worktree functionality
 - Optional: [Windows Terminal](https://github.com/microsoft/terminal) for tabs and panes
+  on Windows; tmux or [iTerm2](https://iterm2.com/) for tabs and panes on macOS
 - Optional: [GitHub CLI](https://cli.github.com/) for the pull-request picker
 
-Without Windows Terminal, tab and pane actions fall back to a new PowerShell window.
-Without Git or outside a repository, ordinary directory navigation remains available.
+Without Windows Terminal, tab and pane actions fall back to a new PowerShell window. On
+macOS without tmux or iTerm2 they open a new Terminal.app window. Without Git or outside
+a repository, ordinary directory navigation remains available.
 
 ## Troubleshooting
 
@@ -413,6 +447,10 @@ Get-Command surf
 
 Windows PowerShell 5.1 and PowerShell 7 use different default user module directories.
 Install Surf from the edition in which you intend to run it.
+
+On macOS, `surf` at a zsh prompt is the function from `~/.config/surf/surf.sh`. If a new
+terminal does not know it, check that your `~/.zshrc` sources that file (the installer
+adds the line) and that `pwsh` is on `PATH`.
 
 ### The worktree view does not open
 
@@ -455,7 +493,7 @@ Import-Module .\Surf\Surf.psd1 -Force -ErrorAction Stop
 Re-run `Import-Module` after editing `Surf.psm1`. Start a fresh development shell after
 editing `SurfJob.cs`, because .NET cannot replace its already-loaded type. Closing the
 development shell returns normal terminals to the Gallery installation. Both copies use
-the same user settings under `%APPDATA%\surf`.
+the same user settings under `%APPDATA%\surf` (`~/.config/surf` on macOS and Linux).
 
 `surf update` always targets the CurrentUser Gallery installation. It never changes files
 inside the repository, even when invoked from an explicitly imported development copy.
@@ -467,8 +505,9 @@ Repository layout:
 | Path | Purpose |
 | --- | --- |
 | `Surf/Surf.psm1` | PowerShell module, state management, Git integration, and TUI |
-| `Surf/SurfJob.cs` | Background process, bounded output buffer, and Windows job object |
+| `Surf/SurfJob.cs` | Background process, bounded output buffer, Windows job object or Unix tree kill |
 | `Surf/Surf.psd1` | Module manifest and release metadata |
+| `install.sh` | One-command macOS/Linux installer: Homebrew pwsh, the module, and the zsh/bash `surf` function |
 | `tests/` | Pester behavior and compatibility tests |
 | `docs/prd/` | Product and implementation decisions for major features |
 

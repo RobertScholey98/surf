@@ -1,5 +1,5 @@
 BeforeAll {
-    Import-Module "$PSScriptRoot\..\Surf\Surf.psd1" -Force
+    Import-Module "$PSScriptRoot/../Surf/Surf.psd1" -Force
 }
 
 Describe 'Expand-SurfTemplate' {
@@ -347,6 +347,7 @@ Describe 'Resolve-SurfKey' {
 }
 
 Describe 'SurfJob process helper' {
+    BeforeAll { InModuleScope Surf { Initialize-SurfJobType } }
     # commands are PowerShell source: the launcher wraps them in powershell -EncodedCommand
 
     It 'captures stdout lines from a real child process' {
@@ -442,15 +443,27 @@ Describe 'SurfJob process helper' {
     }
 
     It 'kills the whole process tree atomically' {
-        $job = New-Object Surf.SurfJob('ping -n 60 127.0.0.1', $TestDrive)
+        # a native grandchild (ping / sleep) proves the kill reaches below the launcher
+        $onWindows = ($PSVersionTable.PSEdition -ne 'Core') -or $IsWindows
+        $longRunner = if ($onWindows) { 'ping -n 60 127.0.0.1' } else { 'sleep 60' }
+        function Get-ChildPids([int]$parent) {
+            if ($onWindows) {
+                return @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $parent" |
+                    Select-Object -ExpandProperty ProcessId)
+            }
+            return @(& ps -eo pid=,ppid= | ForEach-Object {
+                $f = $_.Trim() -split '\s+'
+                if ($f.Count -ge 2 -and [int]$f[1] -eq $parent) { [int]$f[0] }
+            })
+        }
+        $job = New-Object Surf.SurfJob($longRunner, $TestDrive)
         try {
             $deadline = (Get-Date).AddSeconds(15)
-            while (@(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($job.ProcessId)").Count -eq 0 -and (Get-Date) -lt $deadline) {
+            while (@(Get-ChildPids $job.ProcessId).Count -eq 0 -and (Get-Date) -lt $deadline) {
                 Start-Sleep -Milliseconds 100
             }
             $job.HasExited | Should -BeFalse
-            $childPids = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $($job.ProcessId)" |
-                Select-Object -ExpandProperty ProcessId)
+            $childPids = @(Get-ChildPids $job.ProcessId)
             $childPids.Count | Should -BeGreaterThan 0
             $job.KillTree()
             $deadline = (Get-Date).AddSeconds(5)
@@ -601,7 +614,7 @@ Describe 'PS 5.1 List enumeration safety' {
     }
 
     It 'the module never wraps a generic List variable in bare @()' {
-        $src = Get-Content "$PSScriptRoot\..\Surf\Surf.psm1" -Raw
+        $src = Get-Content "$PSScriptRoot/../Surf/Surf.psm1" -Raw
         # $procTable is the only List[object] variable that gets enumerated; the safe
         # forms are `foreach ($x in $procTable)`, `$procTable.ToArray()`, or piping it
         # (`$procTable | Where-Object`). A bare @($procTable) must never reappear.
